@@ -814,6 +814,9 @@ final class WorkServer
         foreach ($worker['channel']->receive() as $message) {
             if (($message['t'] ?? null) === 'ready') {
                 $worker['ready'] = true;
+                // A booted worker says nothing more. Keeping the socket would cost a second descriptor
+                // per worker, and select() and the template's limit stop at 1024.
+                $worker['channel']->close();
 
                 if (! $this->warm) {
                     $this->warm = true; // no warm-up child (e.g. it failed): the first worker warmed it

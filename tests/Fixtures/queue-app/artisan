@@ -94,6 +94,8 @@ if (getenv('FIXTURE_DECLINE') && Runtime::$channel !== null) {
 if (Runtime::$channel !== null) {
     Runtime::$channel->send(['t' => 'ready', 'id' => Runtime::$requestId]);
     Runtime::$channel->flushBlocking(1.0);
+    Runtime::$channel->close(); // as QueueWorkerLink::booted leaves it
+    Runtime::$channel = null;
 }
 
 if (getenv('FIXTURE_SPIN')) {

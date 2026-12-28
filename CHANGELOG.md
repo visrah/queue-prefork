@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. The project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- **More `queue:work` workers per template:** a template kept two descriptors for every running worker and stopped at about 470; the rest ran stock (`out of descriptors`). It now keeps one.
+- **Opt-in JIT:** `QUEUE_PREFORK_JIT_MB` turns on PHP's tracing JIT in the templates, for CPU-bound jobs. Off by default.
+
 ## [1.5.0] - 2026-12-14
 
 - **Stock `queue:work` workers reach the app:** a `queue:work` worker that fell back to stock only wrote a line to stderr, which usually ends up in a process manager log nobody reads. A worker held stock by its template, for example by the crash breaker, wrote nothing for the whole 15 minutes. Once it boots, such a worker now sends the same `queue-prefork.UnitStock` event as Horizon and writes it to the app's log, with the reason. It goes out at most once a minute per reason, and as a warning when the app logs to stdout/stderr without FFI. Off switches, `--once` and `--stop-when-empty` send nothing. Contributed by Serbin Yaroslav (#16).

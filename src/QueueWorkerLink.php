@@ -51,6 +51,10 @@ final class QueueWorkerLink
         // breaker count only what dies before this), however the app's event listeners behave later.
         Runtime::$channel?->send(['t' => 'ready', 'id' => Runtime::$requestId]);
         Runtime::$channel?->flushBlocking(1.0);
+
+        // The template closes its end on `ready`: nothing may be written here again.
+        Runtime::$channel?->close();
+        Runtime::$channel = null;
     }
 
     public static function looping(): ?bool

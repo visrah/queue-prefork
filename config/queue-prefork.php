@@ -20,6 +20,8 @@ return [
         'memory_consumption' => env('QUEUE_PREFORK_OPCACHE_MB', 192),
         'interned_strings_buffer' => env('QUEUE_PREFORK_INTERNED_MB', 32),
         'max_accelerated_files' => env('QUEUE_PREFORK_MAX_FILES', 20000),
+        // MB for PHP's JIT in the templates; 0 keeps it off. Worth it only for CPU-bound jobs.
+        'jit_buffer_size' => env('QUEUE_PREFORK_JIT_MB', 0),
     ],
 
     // Fork safety: descriptors the templates may hold, as comma-separated patterns matched against what

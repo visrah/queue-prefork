@@ -150,6 +150,22 @@ class QueueGatesTest extends QueueCase
         $this->assertStringContainsString('out of descriptors', implode("\n", array_map(fn ($name) => $this->err($name), $names)));
     }
 
+    public function test_a_booted_worker_costs_the_template_one_descriptor(): void
+    {
+        $this->linuxOnly('counts descriptors in /proc');
+        $this->stub('first');
+        $template = $this->templatePid();
+        $fds = fn () => count(scandir("/proc/{$template}/fd"));
+        usleep(500000); // the warm-up child and its channel are gone
+        $before = $fds();
+
+        foreach (range(1, 10) as $n) {
+            $this->stub("w{$n}");
+        }
+
+        $this->assertTrue($this->eventually(fn () => $fds() === $before + 10, 5.0), 'descriptors: '.$before.' then '.$fds());
+    }
+
     public function test_statuses_arrive_long_after_admission(): void
     {
         // Leftover handshake timeouts or a non-blocking flag on the connection would turn these into EOF (exit 1).

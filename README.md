@@ -222,6 +222,7 @@ For a quick off on one host, without a re-cache, use `queue-prefork:switch disab
 | `QUEUE_PREFORK_OPCACHE_MB` | 192 | MB of shared opcache per template, counted once. Raise it if opcache fills up. |
 | `QUEUE_PREFORK_INTERNED_MB` | 32 | MB for interned strings. Package-heavy apps fill PHP's default 8 MB. It comes out of `QUEUE_PREFORK_OPCACHE_MB`, so keep that larger: at or below it, the template can't start and workers run stock. |
 | `QUEUE_PREFORK_MAX_FILES` | 20000 | The most scripts opcache can hold. |
+| `QUEUE_PREFORK_JIT_MB` | 0 | MB for PHP's JIT in the templates; `0` keeps it off. Speeds up CPU-bound PHP, not jobs that wait on a database or API. Extensions that hook execution (Xdebug, some APM agents) make PHP turn the JIT off. |
 | `QUEUE_PREFORK_ALLOW_DESCRIPTORS` | empty | Comma-separated `fnmatch` patterns (or an array) for descriptors a template may hold at startup, e.g. `socket*`. Only for extensions you know are fork-safe. |
 | `QUEUE_PREFORK_THREAD_AUDIT` | `true` | On Linux, refuse a template that has extra threads at startup. |
 | `QUEUE_PREFORK_WARMUP` | `true` | A fresh `queue:work` template boots your app once in a throwaway process, so the first workers fork warm. |
@@ -242,7 +243,7 @@ For a quick off on one host, without a re-cache, use `queue-prefork:switch disab
 | `exit_grace` | 15 | Seconds a forked loop or worker gets for its shutdown code after its command finished. |
 | `allow_unprofiled_workers` | `false` | Allow prefork with datadog-profiling on. Forked children aren't profiled. |
 
-**The template's opcache settings are fixed:** `opcache.enable_cli=1`, `validate_timestamps=1`, `revalidate_freq=0` and `save_comments=1`, with preload and JIT off, whatever your `php.ini` says. Your web server's and other commands' opcache settings are untouched. An `auto_prepend_file` from your CLI ini runs once in every forked worker, as in a fresh process.
+**The template's opcache settings are fixed:** `opcache.enable_cli=1`, `validate_timestamps=1`, `revalidate_freq=0` and `save_comments=1`, with preload off and JIT off unless `QUEUE_PREFORK_JIT_MB` is set, whatever your `php.ini` says. Your web server's and other commands' opcache settings are untouched. An `auto_prepend_file` from your CLI ini runs once in every forked worker, as in a fresh process.
 
 ## Benchmarks
 

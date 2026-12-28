@@ -22,6 +22,7 @@ final class TemplateKey
         'opcache.enable_cli',
         'opcache.interned_strings_buffer',
         'opcache.jit',
+        'opcache.jit_buffer_size',
         'opcache.max_accelerated_files',
         'opcache.memory_consumption',
         'opcache.preload',
@@ -41,6 +42,7 @@ final class TemplateKey
         'QUEUE_PREFORK_LOG_MAX_MB' => '10',
         'QUEUE_PREFORK_LOG_FILES' => '3',
         'QUEUE_PREFORK_WARMUP' => '1',
+        'QUEUE_PREFORK_JIT_MB' => '0',
     ];
 
     /** Each setting's key in config/queue-prefork.php. */
@@ -54,6 +56,7 @@ final class TemplateKey
         'QUEUE_PREFORK_LOG_MAX_MB' => 'shared_log.max_mb',
         'QUEUE_PREFORK_LOG_FILES' => 'shared_log.files',
         'QUEUE_PREFORK_WARMUP' => 'warmup',
+        'QUEUE_PREFORK_JIT_MB' => 'opcache.jit_buffer_size',
     ];
 
     /** Hard limits a forked child can't raise back, so they must match (posix_getrlimit names). */
@@ -167,9 +170,13 @@ final class TemplateKey
     /** The `-d` options the template forces (Master.php keeps the same set for Horizon mode). */
     public static function forcedIni(array $settings): array
     {
+        $jit = max(0, (int) $settings['QUEUE_PREFORK_JIT_MB']);
+
         return [
             'opcache.enable=1', 'opcache.enable_cli=1', 'opcache.validate_timestamps=1', 'opcache.revalidate_freq=0',
-            'opcache.save_comments=1', 'opcache.preload=', 'opcache.jit=disable',
+            'opcache.save_comments=1', 'opcache.preload=',
+            'opcache.jit='.($jit > 0 ? 'tracing' : 'disable'),
+            'opcache.jit_buffer_size='.$jit.'M',
             'opcache.memory_consumption='.(int) $settings['QUEUE_PREFORK_OPCACHE_MB'],
             'opcache.interned_strings_buffer='.(int) $settings['QUEUE_PREFORK_INTERNED_MB'],
             'opcache.max_accelerated_files='.(int) $settings['QUEUE_PREFORK_MAX_FILES'],
