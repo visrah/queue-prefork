@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The project uses [Seman
 ## [Unreleased]
 
 - **More `queue:work` workers per template:** a template kept two descriptors for every running worker and stopped at about 470; the rest ran stock (`out of descriptors`). It now keeps one.
+- **A `queue:work` template answers at once:** between two waits on its sockets, a template with running workers slept 200 ms without watching them, and it took a worker's exit for a failed wait and slept 100 ms. A worker started at a random moment took about 125 ms on average to reach its first loop instead of 75 ms, and up to 300 ms; a stopped worker's exit reached its process manager after 55 ms on average instead of 14 ms. The template now spends the whole idle pass waiting on its sockets, at the same 400 ms pace.
+- **Faster handoff:** with FFI, the stub reads which signals it inherited as ignored from PHP's own table instead of forking five probes: 8 ms less per worker start.
 - **Opt-in JIT:** `QUEUE_PREFORK_JIT_MB` turns on PHP's tracing JIT in the templates, for CPU-bound jobs. Off by default.
 
 ## [1.5.0] - 2026-12-14

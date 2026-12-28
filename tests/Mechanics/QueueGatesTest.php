@@ -166,6 +166,49 @@ class QueueGatesTest extends QueueCase
         $this->assertTrue($this->eventually(fn () => $fds() === $before + 10, 5.0), 'descriptors: '.$before.' then '.$fds());
     }
 
+    public function test_an_idle_template_answers_a_request_as_it_arrives(): void
+    {
+        $this->stub('idle'); // with a worker to watch, the template waits in select()
+        $latency = [];
+
+        foreach ([250, 300, 350] as $idle) {
+            usleep($idle * 1000); // anywhere in its idle pass
+            $start = microtime(true);
+            $this->assertIsArray($this->request(['t' => 'status']));
+            $latency[] = (microtime(true) - $start) * 1000;
+        }
+
+        // A template asleep between two waits answered only when it woke, 50 to 150 ms later.
+        $this->assertLessThan(40, min($latency), 'ms: '.json_encode($latency));
+        $this->assertLessThan(120, max($latency), 'ms: '.json_encode($latency));
+    }
+
+    public function test_a_workers_exit_reaches_its_stub_at_once(): void
+    {
+        $latency = [];
+
+        foreach (['a', 'b', 'c'] as $name) {
+            $stub = $this->stub($name);
+            $worker = $this->workerPid($name);
+            usleep(300000);
+            $this->request(['t' => 'status']); // the template is back in its wait
+            usleep(50000);
+            $start = microtime(true);
+            posix_kill($worker, SIGKILL);
+
+            while (pcntl_waitpid($stub, $status, WNOHANG) !== $stub && microtime(true) - $start < 5.0) {
+                usleep(500);
+            }
+
+            unset($this->stubs[$stub]);
+            $latency[] = (microtime(true) - $start) * 1000;
+            $this->assertTrue(pcntl_wifsignaled($status) && pcntl_wtermsig($status) === SIGKILL, 'the stub died as its worker did');
+        }
+
+        // The exit interrupts the template's wait. Treated as a failed wait, it cost 100 ms.
+        $this->assertLessThan(80, min($latency), 'ms: '.json_encode($latency));
+    }
+
     public function test_statuses_arrive_long_after_admission(): void
     {
         // Leftover handshake timeouts or a non-blocking flag on the connection would turn these into EOF (exit 1).

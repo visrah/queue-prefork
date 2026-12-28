@@ -221,7 +221,7 @@ final class Handoff
             return;
         }
 
-        $ignored = Signals::ignored(); // before connecting: the probes' forks must not hold the connection
+        $ignored = Signals::ignored(table: true); // before connecting: a probe's fork must not hold the connection
 
         if (! $this->connectOrLaunch()) {
             return;

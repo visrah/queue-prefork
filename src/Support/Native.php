@@ -83,6 +83,9 @@ final class Native
 
     private static ?string $unavailable = null;
 
+    /** PHP's own zend_sigaction(), bound on first use. */
+    private static ?FFI $zend = null;
+
     /** @var array<string, int> */
     private array $c;
 
@@ -176,6 +179,30 @@ final class Native
             $this->close($a);
             $this->close($b);
         }
+    }
+
+    /**
+     * What PHP found a signal set to when it started: 0 (default), 1 (ignored), or null when this build
+     * can't tell. PHP takes over the signals it manages and keeps the dispositions it inherited in its
+     * own table, which only its zend_sigaction() reads back; a build without Zend signal handling has no
+     * such function.
+     */
+    public static function inheritedDisposition(int $signal): ?int
+    {
+        if (! self::available()) {
+            return null;
+        }
+
+        try {
+            self::$zend ??= FFI::cdef('void zend_sigaction(int signo, const void *act, void *oldact);');
+            $old = self::$zend->new('uintptr_t[64]'); // any platform's struct sigaction, handler first
+            self::$zend->zend_sigaction($signal, null, FFI::addr($old));
+            $handler = $old[0];
+        } catch (Throwable) {
+            return null;
+        }
+
+        return $handler === 0 || $handler === 1 ? $handler : null; // SIG_DFL, SIG_IGN; else someone's handler
     }
 
     public function errno(): int

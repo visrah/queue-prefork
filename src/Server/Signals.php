@@ -2,6 +2,7 @@
 
 namespace Tevkert\QueuePrefork\Server;
 
+use Tevkert\QueuePrefork\Support\Native;
 use Tevkert\QueuePrefork\Support\Process;
 
 /** Flag-only signal handling for the servers: handlers record, the main loop acts. */
@@ -46,15 +47,26 @@ final class Signals
         return $pending;
     }
 
+    /** Whether a recorded signal is waiting for take(): what interrupted a blocking call. */
+    public static function arrived(): bool
+    {
+        pcntl_signal_dispatch();
+
+        return self::$pending !== [];
+    }
+
     /**
      * Which of the IGNORABLE signals this PHP process ignores. PHP catches the signals it manages and
      * ignores the ones it inherited as ignored (nohup) itself, so /proc shows them as caught and an exec
-     * would reset them: only a forked child that signals itself tells. A signal with a PHP handler
-     * isn't ignored (the application replaces or keeps that handler as it boots).
+     * would reset them: only a forked child that signals itself tells, or PHP's own table of what it
+     * inherited. A signal with a PHP handler isn't ignored (the application replaces or keeps that
+     * handler as it boots).
      *
+     * @param  bool  $table  read PHP's table where FFI reaches it (the stub, which has FFI loaded and
+     *                       starts with every worker), and fork only for what it doesn't tell
      * @return list<int>
      */
-    public static function ignored(): array
+    public static function ignored(bool $table = false): array
     {
         $ignored = [];
 
@@ -63,6 +75,16 @@ final class Signals
 
             if ($handler !== SIG_DFL) {
                 if ($handler === SIG_IGN) {
+                    $ignored[] = $signal;
+                }
+
+                continue;
+            }
+
+            $inherited = $table ? Native::inheritedDisposition($signal) : null;
+
+            if ($inherited !== null) {
+                if ($inherited === 1) {
                     $ignored[] = $signal;
                 }
 

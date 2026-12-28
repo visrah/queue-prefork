@@ -229,17 +229,23 @@ final class WorkServer
 
             $write = $except = null;
 
-            if ($read !== [] && @stream_select($read, $write, $except, 0, 200000) === false) {
-                // Out of select()'s reach (a descriptor past 1023) or interrupted: don't spin.
-                if (microtime(true) - $this->lastSelectFailure > 60) {
-                    $this->log('stream_select failed: '.(error_get_last()['message'] ?? 'unknown error'));
-                }
-
-                $this->lastSelectFailure = microtime(true);
+            // An idle pass every 400 ms. All of it is spent in select(), so a stub's request and a
+            // worker's exit are served as they arrive.
+            if ($read === []) {
+                usleep(200000); // nothing to watch (unpublished and drained): just the signals and the clock
+            } elseif (@stream_select($read, $write, $except, 0, 400000) === false) {
                 $read = [];
-                usleep(100000);
-            } elseif ($read === []) {
-                usleep(200000);
+
+                // A signal (a worker's exit) interrupts the wait: the loop handles it now. Any other
+                // failure is out of select()'s reach (a descriptor past 1023): don't spin on it.
+                if (! Signals::arrived()) {
+                    if (microtime(true) - $this->lastSelectFailure > 60) {
+                        $this->log('stream_select failed: '.(error_get_last()['message'] ?? 'unknown error'));
+                    }
+
+                    $this->lastSelectFailure = microtime(true);
+                    usleep(100000);
+                }
             }
 
             $this->accept($this->listener !== null && in_array($this->listener, $read, true));
