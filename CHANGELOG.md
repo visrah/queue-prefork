@@ -4,9 +4,10 @@ All notable changes to this project are documented here. The project uses [Seman
 
 ## [Unreleased]
 
-- **More `queue:work` workers per template:** a template kept two descriptors for every running worker and stopped at about 470; the rest ran stock (`out of descriptors`). It now keeps one.
-- **A `queue:work` template answers at once:** between two waits on its sockets, a template with running workers slept 200 ms without watching them, and it took a worker's exit for a failed wait and slept 100 ms. A worker started at a random moment took about 125 ms on average to reach its first loop instead of 75 ms, and up to 300 ms; a stopped worker's exit reached its process manager after 55 ms on average instead of 14 ms. The template now spends the whole idle pass waiting on its sockets, at the same 400 ms pace.
-- **Faster handoff:** with FFI, the stub reads which signals it inherited as ignored from PHP's own table instead of forking five probes: 8 ms less per worker start.
+- **More `queue:work` workers per template:** a template kept two descriptors for every running worker and stopped at about 470; the rest ran stock (`out of descriptors`). It now keeps one. On Linux with FFI it also waits with `poll()` instead of `select()` and raises its own soft open-files limit to the hard one (at most 65,536), so descriptor 1024 is no longer a ceiling. Workers still get their program's own limits.
+- **Lighter `queue:work` template:** it reads only the connections that have something to say, checks each stub once a second instead of twice, and wakes about once a second when idle. With 470 idle workers it used 0.7 % of a core instead of 1.9 %. It also notices a new worker's request and a worker's exit at once, where it could sleep up to 200 ms first.
+- **Less memory with many `queue:work` workers:** a template kept every running worker's command line and environment, and the workers forked later copied much of it. With 200 idle workers and a small environment, all processes together used 659 MB instead of 776 MB; the larger the environment, the more it saves.
+- **Faster stops and handoff:** a worker's exit reaches its process manager after about 14 ms instead of 55 ms, and with FFI the stub no longer forks five probes to read which signals it inherited as ignored.
 - **Opt-in JIT:** `QUEUE_PREFORK_JIT_MB` turns on PHP's tracing JIT in the templates, for CPU-bound jobs. Off by default.
 
 ## [1.5.0] - 2026-12-14

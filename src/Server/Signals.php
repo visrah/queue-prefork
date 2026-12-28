@@ -47,14 +47,6 @@ final class Signals
         return $pending;
     }
 
-    /** Whether a recorded signal is waiting for take(): what interrupted a blocking call. */
-    public static function arrived(): bool
-    {
-        pcntl_signal_dispatch();
-
-        return self::$pending !== [];
-    }
-
     /**
      * Which of the IGNORABLE signals this PHP process ignores. PHP catches the signals it manages and
      * ignores the ones it inherited as ignored (nohup) itself, so /proc shows them as caught and an exec

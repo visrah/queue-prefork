@@ -204,7 +204,11 @@ final class Channel
             $read = [$this->stream];
             $write = $this->out !== '' ? [$this->stream] : null;
             $except = null;
-            @stream_select($read, $write, $except, 0, (int) min(1000000, $left * 1e6));
+
+            if (@stream_select($read, $write, $except, 0, (int) min(1000000, $left * 1e6)) === false) {
+                usleep(1000); // interrupted, or a descriptor past select()'s 1023: don't spin
+            }
+
             $this->flush();
         }
     }

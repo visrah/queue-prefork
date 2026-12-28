@@ -25,6 +25,9 @@ final class Native
         struct sockaddr_un { uint16_t sun_family; char sun_path[108]; };
         struct ucred { int32_t pid; uint32_t uid; uint32_t gid; };
         struct timeval { long tv_sec; long tv_usec; };
+        struct pollfd { int fd; short events; short revents; };
+        struct timespec { long tv_sec; long tv_nsec; };
+        int ppoll(struct pollfd *fds, unsigned long count, const struct timespec *timeout, const void *sigmask);
         int *__errno_location(void);';
 
     private const DARWIN = '
@@ -79,6 +82,8 @@ final class Native
 
     private const F_SETFL = 4;
 
+    private const POLLIN = 1;
+
     private static ?self $instance = null;
 
     private static ?string $unavailable = null;
@@ -90,6 +95,11 @@ final class Native
     private array $c;
 
     private bool $linux;
+
+    /** poll()'s array, kept between calls, and how many entries it holds. */
+    private ?CData $polled = null;
+
+    private int $pollRoom = 0;
 
     private function __construct(private FFI $ffi, string $os)
     {
@@ -353,6 +363,65 @@ final class Native
             'eof' => $n === 0,
             'truncated' => ($msg->msg_flags & $this->c['MSG_CTRUNC']) !== 0,
         ];
+    }
+
+    /**
+     * Linux: which of $fds can be read (data, end of file or an error) within $seconds. Unlike
+     * stream_select(), it takes descriptors past 1023, and signals the caller blocked are delivered while
+     * it waits, and end it: the result is then empty, as after the timeout.
+     *
+     * @template K of array-key
+     *
+     * @param  array<K, int>  $fds
+     * @return array<K, true>
+     */
+    public function poll(array $fds, float $seconds): array
+    {
+        $count = count($fds);
+
+        if ($this->polled === null || $count > $this->pollRoom) {
+            $this->pollRoom = max(64, 2 * $count);
+            $this->polled = $this->ffi->new("struct pollfd[{$this->pollRoom}]");
+        }
+
+        $polled = $this->polled;
+        $i = 0;
+
+        foreach ($fds as $fd) {
+            $entry = $polled[$i++];
+            $entry->fd = $fd;
+            $entry->events = self::POLLIN;
+        }
+
+        $timeout = $this->ffi->new('struct timespec');
+        $timeout->tv_sec = (int) $seconds;
+        $timeout->tv_nsec = (int) (($seconds - (int) $seconds) * 1e9);
+        $mask = $this->ffi->new('char[128]'); // an empty sigset_t: no signal blocked
+        $left = $this->ffi->ppoll(FFI::addr($polled[0]), $count, FFI::addr($timeout), FFI::addr($mask));
+
+        if ($left < 0) {
+            if (in_array($this->errno(), [0, $this->c['EINTR']], true)) {
+                return [];
+            }
+
+            $this->fail('ppoll');
+        }
+
+        $ready = [];
+        $i = 0;
+
+        foreach ($fds as $key => $fd) {
+            if ($left <= 0) {
+                break;
+            }
+
+            if ($polled[$i++]->revents !== 0) {
+                $ready[$key] = true;
+                $left--;
+            }
+        }
+
+        return $ready;
     }
 
     /** Bounds every send and receive on $fd by $seconds; 0 removes the bounds. */

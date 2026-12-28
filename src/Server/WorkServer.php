@@ -40,6 +40,9 @@ final class WorkServer
 
     private const MARKER_TTL = 900;
 
+    /** Open files a template that polls may use, within its hard limit: about one per running worker. */
+    private const MAX_DESCRIPTORS = 65536;
+
     private const WASTE_RETIRE_PERCENT = 20.0;
 
     /** A fresh template holds other spawns at most this long while its first worker warms the opcache. */
@@ -89,7 +92,7 @@ final class WorkServer
 
     private float $lastRetireCheck = 0.0;
 
-    private float $lastSelectFailure = 0.0;
+    private float $lastWaitFailure = 0.0;
 
     /** The ini's max_execution_time, which this template disarmed for itself and re-arms in each worker. */
     private int $timeLimit = 0;
@@ -111,6 +114,15 @@ final class WorkServer
     private ?int $warmupPid = null;
 
     private ?Channel $warmup = null;
+
+    /** Whether wait() uses poll(), through FFI, instead of select() with its limit of descriptor 1024. */
+    private bool $polls = false;
+
+    /** @var array<string, ?int> the descriptors of the listener and the warm-up channel, for poll() */
+    private array $fds = [];
+
+    /** @var array<string, true> clients whose worker's channel is still open: it closes on `ready` */
+    private array $booting = [];
 
     private float $lastChangeCheck = 0.0;
 
@@ -190,6 +202,13 @@ final class WorkServer
             RoleGuard::exitServer(0); // another template of this key is serving
         }
 
+        $this->fds['listener'] = $this->native && PHP_OS_FAMILY === 'Linux' ? Fd::number($this->listener) : null;
+        $this->polls = $this->fds['listener'] !== null;
+
+        if ($this->polls) {
+            $this->raiseDescriptorLimit();
+        }
+
         $this->sharedLog?->takeLease();
         $this->sharedLog?->pruneSets();
 
@@ -202,7 +221,12 @@ final class WorkServer
         }
 
         $this->log('serving '.$this->release.' ('.$this->output.' mode)');
-        Signals::install([SIGCHLD, SIGTERM, SIGINT, SIGQUIT, SIGHUP], [SIGUSR1, SIGUSR2, SIGPIPE]);
+        $signals = [SIGCHLD, SIGTERM, SIGINT, SIGQUIT, SIGHUP];
+        Signals::install($signals, [SIGUSR1, SIGUSR2, SIGPIPE]);
+
+        if ($this->polls) {
+            pcntl_sigprocmask(SIG_BLOCK, $signals); // delivered only inside wait(); a forked child resets its mask
+        }
 
         while (true) {
             foreach (array_keys(Signals::take()) as $signal) {
@@ -211,51 +235,22 @@ final class WorkServer
                 }
             }
 
-            $read = $this->listener !== null ? [$this->listener] : [];
+            $ready = $this->wait();
 
-            if ($this->warmup !== null && $this->warmup->isOpen()) {
-                $read[] = $this->warmup->stream();
+            if (isset($ready['listener'])) {
+                $ready += $this->accept(); // a new stub has usually sent its request already
             }
 
-            foreach ($this->clients as $client) {
-                if (is_resource($client['stream'])) {
-                    $read[] = $client['stream'];
-                }
-
-                if (isset($client['worker']) && $client['worker']['channel']->isOpen()) {
-                    $read[] = $client['worker']['channel']->stream();
-                }
-            }
-
-            $write = $except = null;
-
-            // An idle pass every 400 ms. All of it is spent in select(), so a stub's request and a
-            // worker's exit are served as they arrive.
-            if ($read === []) {
-                usleep(200000); // nothing to watch (unpublished and drained): just the signals and the clock
-            } elseif (@stream_select($read, $write, $except, 0, 400000) === false) {
-                $read = [];
-
-                // A signal (a worker's exit) interrupts the wait: the loop handles it now. Any other
-                // failure is out of select()'s reach (a descriptor past 1023): don't spin on it.
-                if (! Signals::arrived()) {
-                    if (microtime(true) - $this->lastSelectFailure > 60) {
-                        $this->log('stream_select failed: '.(error_get_last()['message'] ?? 'unknown error'));
-                    }
-
-                    $this->lastSelectFailure = microtime(true);
-                    usleep(100000);
-                }
-            }
-
-            $this->accept($this->listener !== null && in_array($this->listener, $read, true));
-
-            foreach (array_keys($this->clients) as $id) {
-                $job = $this->readClient($id) ?? $this->readWorker($id);
+            foreach (array_keys(array_intersect_key($this->clients, $ready)) as $id) {
+                $job = $this->readClient($id);
 
                 if ($job !== null) {
                     return $job;
                 }
+            }
+
+            foreach (array_keys($this->booting) as $id) {
+                $this->readWorker($id);
             }
 
             $this->readWarmup();
@@ -274,6 +269,114 @@ final class WorkServer
                     return $job;
                 }
             }
+        }
+    }
+
+    /**
+     * Waits until a stub, the listener or the warm-up child has something to read, a signal arrives, or
+     * it's time for something else. Only what is readable is read then: with hundreds of idle workers,
+     * reading every connection on every pass was most of this process's work. Workers' own channels aren't
+     * waited for: they are read on every pass while a worker boots, and an exit is a signal (SIGCHLD).
+     *
+     * With poll(), signals are blocked outside the wait, so none can slip in just before it: it may last
+     * until the next housekeeping. select() can miss one, hence its 200 ms.
+     *
+     * @return array<string, true> 'listener', 'warmup' and the ids of the readable clients
+     */
+    private function wait(): array
+    {
+        $streams = $this->listener !== null ? ['listener' => $this->listener] : [];
+
+        if ($this->warmup !== null && $this->warmup->isOpen()) {
+            $streams['warmup'] = $this->warmup->stream();
+        }
+
+        foreach ($this->clients as $id => $client) {
+            if (is_resource($client['stream'])) {
+                $streams[$id] = $client['stream'];
+            }
+        }
+
+        if ($this->polls) {
+            return $this->poll($streams);
+        }
+
+        if ($streams === []) {
+            usleep(200000);
+
+            return [];
+        }
+
+        $write = $except = null;
+
+        if (@stream_select($streams, $write, $except, 0, 200000) !== false) {
+            return array_fill_keys(array_keys($streams), true);
+        }
+
+        $error = error_get_last()['message'] ?? 'unknown error';
+
+        if (str_contains($error, '[4]')) {
+            return []; // EINTR: a signal, usually a worker's exit
+        }
+
+        return $this->waitFailed($error, $streams); // e.g. out of its reach: a descriptor past 1023
+    }
+
+    /**
+     * @param  array<string, resource>  $streams
+     * @return array<string, true>
+     */
+    private function poll(array $streams): array
+    {
+        $fds = [];
+
+        foreach ($streams as $id => $stream) {
+            $fds[$id] = $this->clients[$id]['fd'] ?? $this->fds[$id] ??= Fd::number($stream);
+        }
+
+        $wait = min($this->booting === [] ? 1.0 : 0.2, $this->lastHousekeeping + 1.0 - microtime(true));
+
+        try {
+            return Native::get()->poll(array_filter($fds, 'is_int'), max(0.0, $wait));
+        } catch (Throwable $e) {
+            return $this->waitFailed($e->getMessage(), $streams);
+        }
+    }
+
+    /**
+     * Don't spin, and read everything.
+     *
+     * @param  array<string, resource>  $streams
+     * @return array<string, true>
+     */
+    private function waitFailed(string $error, array $streams): array
+    {
+        if (microtime(true) - $this->lastWaitFailure > 60) {
+            $this->log('waiting for connections failed: '.$error);
+        }
+
+        $this->lastWaitFailure = microtime(true);
+        usleep(100000);
+
+        return array_fill_keys(array_keys($streams), true);
+    }
+
+    /**
+     * poll() has no descriptor limit of its own, so the template may use its whole hard limit. Every worker
+     * gets its stub's own soft limit back (WorkerContext::apply()); the hard limit is part of the key.
+     */
+    private function raiseDescriptorLimit(): void
+    {
+        $limits = posix_getrlimit() ?: [];
+        $soft = $limits['soft openfiles'] ?? 'unlimited';
+        $hard = $limits['hard openfiles'] ?? 'unlimited';
+
+        if (is_int($soft) && $soft < self::MAX_DESCRIPTORS) {
+            @posix_setrlimit(
+                POSIX_RLIMIT_NOFILE,
+                is_int($hard) ? min($hard, self::MAX_DESCRIPTORS) : self::MAX_DESCRIPTORS,
+                is_int($hard) ? $hard : POSIX_RLIMIT_INFINITY,
+            );
         }
     }
 
@@ -334,18 +437,18 @@ final class WorkServer
         return true;
     }
 
-    private function accept(bool $readable): void
+    /** @return array<string, true> the ids of the new clients */
+    private function accept(): array
     {
-        if ($this->listener === null) {
-            return;
-        }
-
         $accepted = 0;
+        $new = [];
 
         while (($stream = @stream_socket_accept($this->listener, 0)) !== false) {
             $accepted++;
 
-            if ($this->retiring || ! $this->descriptorRoom()) {
+            $fd = $this->native ? Fd::number($stream) : null;
+
+            if ($this->retiring || ($this->native && $fd === null) || ! $this->descriptorRoom()) {
                 @fwrite($stream, json_encode(['t' => 'refused', 'reason' => $this->retiring ? 'retiring' : 'out of descriptors'])."\n");
                 fclose($stream); // the stub boots stock
 
@@ -354,9 +457,10 @@ final class WorkServer
 
             stream_set_blocking($stream, false);
             $id = 'c'.(int) $stream;
+            $new[$id] = true;
             $this->clients[$id] = [
                 'stream' => $stream,
-                'fd' => $this->native ? Fd::number($stream) : null,
+                'fd' => $fd,
                 'in' => '',
                 'fds' => [],
                 'state' => 'new',
@@ -365,20 +469,22 @@ final class WorkServer
             $this->lastActivity = microtime(true);
         }
 
-        if ($readable && $accepted === 0) {
+        if ($accepted === 0) {
             usleep(100000); // a pending connection we couldn't accept (EMFILE): don't spin on it
         }
+
+        return $new;
     }
 
     /**
      * Room for one more handshake (its stream, three stdio descriptors, then a channel) on top of those
-     * still pending: below both select()'s limit of descriptor 1024 and the template's own open-files
-     * limit, with a margin.
+     * still pending: below the template's own open-files limit and, where it can't poll(), select()'s
+     * limit of descriptor 1024, with a margin.
      */
     private function descriptorRoom(): bool
     {
         $soft = (posix_getrlimit() ?: [])['soft openfiles'] ?? 1024;
-        $limit = min(1024, is_numeric($soft) ? (int) $soft : PHP_INT_MAX);
+        $limit = min($this->polls ? self::MAX_DESCRIPTORS : 1024, is_numeric($soft) ? (int) $soft : PHP_INT_MAX);
         $reserved = 0;
 
         foreach ($this->clients as $client) {
@@ -389,7 +495,7 @@ final class WorkServer
         }
 
         // New descriptors take the lowest free numbers, so the count is what nears the limit.
-        return count(Audit::openFds()) + $reserved + 5 < $limit - max(8, intdiv($limit, 16));
+        return count(Audit::listFds()) + $reserved + 5 < $limit - max(8, intdiv($limit, 16));
     }
 
     private function readClient(string $id): ?ChildJob
@@ -729,6 +835,7 @@ final class WorkServer
         }
 
         $this->workers[$pid] = $id;
+        $this->booting[$id] = true;
         $this->clients[$id]['worker'] = [
             'pid' => $pid,
             'start' => $start,
@@ -806,13 +913,19 @@ final class WorkServer
         $worker['admitted'] = true;
         $this->clients[$id]['state'] = 'running';
 
+        // Its command line and environment are the worker's now: this template needs only the stub's identity.
+        $this->clients[$id]['context'] = array_intersect_key($this->clients[$id]['context'], ['pid' => 1, 'start' => 1]);
+        unset($this->clients[$id]['request']);
+
         return null;
     }
 
-    private function readWorker(string $id): ?ChildJob
+    private function readWorker(string $id): void
     {
         if (! isset($this->clients[$id]['worker'])) {
-            return null;
+            unset($this->booting[$id]);
+
+            return;
         }
 
         $worker = &$this->clients[$id]['worker'];
@@ -821,8 +934,9 @@ final class WorkServer
             if (($message['t'] ?? null) === 'ready') {
                 $worker['ready'] = true;
                 // A booted worker says nothing more. Keeping the socket would cost a second descriptor
-                // per worker, and select() and the template's limit stop at 1024.
+                // per worker, of a number the open-files limit (and select(), where it's used) bounds.
                 $worker['channel']->close();
+                unset($this->booting[$id]);
 
                 if (! $this->warm) {
                     $this->warm = true; // no warm-up child (e.g. it failed): the first worker warmed it
@@ -836,7 +950,9 @@ final class WorkServer
             }
         }
 
-        return null;
+        if (! $worker['channel']->isOpen()) {
+            unset($this->booting[$id]);
+        }
     }
 
     private function readWarmup(): void
@@ -923,6 +1039,7 @@ final class WorkServer
         $now = microtime(true);
         $this->lastHousekeeping = $now;
         Identity::forgetCache();
+        $alive = []; // a stub's client entry and its request files ask about the same process
 
         if ($this->warmupPid !== null && $this->warmingUntil !== null && $now >= $this->warmingUntil) {
             // A warm-up boot still here never got to leave (a listener stopping the worker events, a
@@ -954,14 +1071,14 @@ final class WorkServer
             } elseif (in_array($client['state'], ['parked', 'running'], true)) {
                 $request = $client['context'];
 
-                if (! Identity::alive($request['pid'], $request['start'])) {
+                if (! ($alive[$request['pid']][$request['start']] = Identity::alive($request['pid'], $request['start']))) {
                     $this->stubGone($id, 'stub gone');
                 }
             }
         }
 
         foreach ($this->requestFiles as $request => $owner) {
-            if (! Identity::alive($owner['pid'], $owner['start'])) {
+            if (! ($alive[$owner['pid']][$owner['start']] ?? Identity::alive($owner['pid'], $owner['start']))) {
                 @unlink("{$this->runtime}/req-{$request}.argv");
                 @unlink("{$this->runtime}/req-{$request}.st");
                 unset($this->requestFiles[$request]);

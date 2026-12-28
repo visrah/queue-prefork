@@ -61,12 +61,6 @@ parameters:
 			path: src/Server/WorkServer.php
 
 		-
-			message: '#^Method Tevkert\\QueuePrefork\\Server\\WorkServer\:\:readWorker\(\) never returns Tevkert\\QueuePrefork\\Server\\ChildJob so it can be removed from the return type\.$#'
-			identifier: return.unusedType
-			count: 1
-			path: src/Server/WorkServer.php
-
-		-
 			message: '#^Method Tevkert\\QueuePrefork\\Server\\WorkServer\:\:refuse\(\) never returns Tevkert\\QueuePrefork\\Server\\ChildJob so it can be removed from the return type\.$#'
 			identifier: return.unusedType
 			count: 1

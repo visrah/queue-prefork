@@ -55,6 +55,45 @@ class NativeTest extends TestCase
         pcntl_waitpid($client, $status);
     }
 
+    public function test_poll_names_what_is_readable_and_lets_blocked_signals_in(): void
+    {
+        if (PHP_OS_FAMILY !== 'Linux') {
+            $this->markTestSkipped('Linux only');
+        }
+
+        [$a, $b] = $this->native->socketPair();
+        [$c, $d] = $this->native->socketPair();
+        $fds = ['quiet' => $a, 'talks' => $c];
+
+        $this->assertSame([], $this->native->poll($fds, 0.01));
+        $this->native->send($d, 'x');
+        $this->assertSame(['talks' => true], $this->native->poll($fds, 1.0));
+        $this->native->close($b);
+        $this->assertSame(['quiet' => true, 'talks' => true], $this->native->poll($fds, 1.0), 'an end of file counts');
+
+        $caught = 0;
+        $handler = pcntl_signal_get_handler(SIGUSR1);
+        $async = pcntl_async_signals(false);
+        pcntl_signal(SIGUSR1, function () use (&$caught): void {
+            $caught++;
+        });
+        pcntl_sigprocmask(SIG_BLOCK, [SIGUSR1], $mask);
+        posix_kill(getmypid(), SIGUSR1); // pending before the wait, which it must still end
+        $at = microtime(true);
+
+        try {
+            $this->assertSame([], $this->native->poll([], 5.0));
+            $this->assertLessThan(1.0, microtime(true) - $at);
+            pcntl_signal_dispatch();
+            $this->assertSame(1, $caught);
+        } finally {
+            pcntl_sigprocmask(SIG_SETMASK, $mask);
+            pcntl_signal(SIGUSR1, $handler);
+            pcntl_async_signals($async);
+            array_map($this->native->close(...), [$a, $c, $d]);
+        }
+    }
+
     public function test_descriptors_travel_with_the_message(): void
     {
         [$a, $b] = $this->native->socketPair();

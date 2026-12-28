@@ -209,6 +209,59 @@ class QueueGatesTest extends QueueCase
         $this->assertLessThan(80, min($latency), 'ms: '.json_encode($latency));
     }
 
+    public function test_a_template_serves_workers_past_descriptor_1024_and_gives_them_their_own_limit(): void
+    {
+        $this->linuxOnly('only Linux templates poll()');
+        $limits = posix_getrlimit();
+
+        if (is_int($limits['hard openfiles']) && $limits['hard openfiles'] < 16384) {
+            $this->markTestSkipped('the hard limit on open files is too low');
+        }
+
+        $env = ['FIXTURE_FORGE_ENV' => '1'];
+        $this->stub('first', $env, shell: 'ulimit -Sn 1024; ');
+        $hard = is_int($limits['hard openfiles']) ? $limits['hard openfiles'] : POSIX_RLIMIT_INFINITY;
+        posix_setrlimit(POSIX_RLIMIT_NOFILE, 4096, $hard);
+
+        try {
+            $socket = glob($this->runtime.'/*.sock')[0];
+            $crowd = [];
+
+            for ($i = 0; $i < 1100; $i++) { // each holds a descriptor of the template for the 5 s it has to speak
+                $crowd[] = stream_socket_client('unix://'.$socket, $errno, $error, 2.0);
+            }
+
+            $this->assertTrue($this->eventually(fn () => count(glob("/proc/{$this->templatePid()}/fd/*")) > 1100, 5.0));
+            $stub = $this->stub('high', $env, shell: 'ulimit -Sn 1024; ');
+            $this->assertGreaterThan(1100, max(array_map(fn ($fd) => (int) basename($fd), glob("/proc/{$this->templatePid()}/fd/*"))));
+        } finally {
+            array_map('fclose', array_filter($crowd ?? []));
+            posix_setrlimit(POSIX_RLIMIT_NOFILE, is_int($limits['soft openfiles']) ? $limits['soft openfiles'] : $hard, $hard);
+        }
+
+        $this->assertSame($this->templatePid(), Identity::ppid($this->workerPid('high')));
+        $this->assertStringContainsString(' files=1024 ', $this->out('first'));
+        $this->assertStringContainsString(' files=1024 ', $this->out('high'));
+        posix_kill($stub, SIGTERM);
+        $this->assertSame(['exit' => 7], $this->waitFor($stub, 5.0));
+        $this->assertStringNotContainsString('waiting for connections failed', $this->templateLog());
+    }
+
+    public function test_an_idle_template_wakes_about_once_a_second(): void
+    {
+        $this->linuxOnly('only Linux templates poll()');
+        $stub = $this->stub('idle');
+        $wakes = fn (): int => preg_match('/^voluntary_ctxt_switches:\s+(\d+)/m', file_get_contents("/proc/{$this->templatePid()}/status"), $m) ? (int) $m[1] : 0;
+        usleep(1200000); // the worker's boot is over
+        $before = $wakes();
+        usleep(3000000);
+
+        $this->assertLessThanOrEqual(8, $wakes() - $before);
+
+        posix_kill($this->workerPid('idle'), SIGKILL); // a signal still ends the wait at once
+        $this->assertSame(['signal' => SIGKILL], $this->waitFor($stub, 0.7));
+    }
+
     public function test_statuses_arrive_long_after_admission(): void
     {
         // Leftover handshake timeouts or a non-blocking flag on the connection would turn these into EOF (exit 1).
