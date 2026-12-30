@@ -81,7 +81,7 @@ class QueueWorkParityTest extends QueueWorkCase
     {
         // supervisord SIGKILLs the program's group after stopwaitsecs. The stub dies with it; the
         // template then SIGKILLs the stub's worker (its own process group) within about a second.
-        $old = self::startSleepers(self::STOPWAIT + 15, steady: true);
+        $old = self::startSleepers(self::STOPWAIT + 90, steady: true);
         self::both(fn ($c) => self::supervisorctl($c, "stop 'queue-work:*'"));
 
         self::waitBoth(fn ($c) => self::gone($c, $old[$c]), 5, 'the old workers to be killed');
